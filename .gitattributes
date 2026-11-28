@@ -1,0 +1,3 @@
+/data/mock_transcripts.json -text
+/workflows/*.json text eol=lf
+/scripts/*.sh text eol=lf

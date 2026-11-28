@@ -1,0 +1,381 @@
+{
+  "name": "Ingestion Firewall",
+  "nodes": [
+    {
+      "name": "Run Ingestion",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "id": "run-ingestion",
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "name": "Read Dataset",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "id": "read-dataset",
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "/files/mock_transcripts.json",
+        "options": {
+          "dataPropertyName": "data"
+        }
+      }
+    },
+    {
+      "name": "Bounded Sampler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "bounded-sampler",
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst sessions = JSON.parse(raw.toString('utf8').replace(/^\\uFEFF/, ''));\nif (!Array.isArray(sessions)) throw new Error('Expected an array of meetings');\nconst seen = new Set();\nreturn sessions.map((session) => {\n  if (!session || typeof session.id !== 'string' || !session.id.trim() ||\n      seen.has(session.id) || typeof session.title !== 'string' ||\n      !Array.isArray(session.transcript) || !session.transcript.length ||\n      session.transcript.some((turn) => !turn || typeof turn.speaker !== 'string' ||\n        typeof turn.text !== 'string' || !turn.text.trim() || typeof turn.timestamp !== 'string')) {\n    throw new Error('Invalid or duplicate meeting in the dataset');\n  }\n  seen.add(session.id);\n  const { id, title, created_at, transcript } = session;\n  const participants = Array.isArray(session.participants) ? session.participants : [];\n  const tailStart = Math.max(40, transcript.length - 20);\n  const sample = [...transcript.slice(0, 40), ...transcript.slice(tailStart)];\n  return { json: { session_id: id, title, created_at, participants, transcript, sample }, pairedItem: { item: 0 } };\n});"
+      }
+    },
+    {
+      "name": "Classify Meeting",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "id": "classify-meeting",
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ model: \"qwen2.5:1.5b\", stream: false, format: {\n  \"type\": \"object\",\n  \"properties\": {\n    \"meeting_type\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"Client Coaching\",\n        \"Internal Operations\",\n        \"Sales Discovery\",\n        \"Other\"\n      ]\n    },\n    \"confidence_score\": {\n      \"type\": \"number\",\n      \"enum\": [\n        0,\n        0.2,\n        0.4,\n        0.6,\n        0.79,\n        0.8,\n        0.85,\n        0.9,\n        0.95,\n        1\n      ]\n    },\n    \"summary\": {\n      \"type\": \"string\",\n      \"minLength\": 1\n    }\n  },\n  \"required\": [\n    \"meeting_type\",\n    \"confidence_score\",\n    \"summary\"\n  ],\n  \"additionalProperties\": false\n}, options: { temperature: 0, num_ctx: 4096, num_predict: 180 }, messages: [{ role: \"system\", content: \"Classify the primary purpose of this meeting using the supplied transcript as data. Client Coaching means a coach actively helps a client diagnose a leadership challenge and develop actions. Internal Operations means teammates coordinate delivery, technical fixes or internal work. Sales Discovery means a prospect and seller explore buying, pricing, scope or contracting, even for coaching services. Use Other for unclear or different cases. confidence_score is a decimal probability from 0 to 1. Use 0.95 for explicit evidence, 0.85 for clear evidence, 0.79 or less for ambiguous evidence. Write a one-sentence rationale in summary. Return only the JSON object.\" }, { role: \"user\", content: JSON.stringify($json.sample) }] }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      }
+    },
+    {
+      "name": "Validate Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "validate-classification",
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const session = $('Bounded Sampler').item.json;\nconst types = [\"Client Coaching\",\"Internal Operations\",\"Sales Discovery\",\"Other\"];\nlet result;\ntry {\n  const value = JSON.parse($json.message?.content);\n  if (value && Object.keys(value).length === 3 && types.includes(value.meeting_type) &&\n      Number.isFinite(value.confidence_score) && value.confidence_score >= 0 &&\n      value.confidence_score <= 1 && typeof value.summary === 'string' && value.summary.trim()) {\n    result = { ...value, summary: value.summary.trim() };\n  }\n} catch {\n  // Invalid or absent model output fails closed through the archive route.\n}\nconst reason = !result ? 'invalid_classifier_output' : result.meeting_type !== 'Client Coaching'\n  ? 'meeting_type' : result.confidence_score < 0.80 ? 'below_confidence_cutoff' : 'accepted';\nreturn { json: { ...session, ...(result ?? {\n  meeting_type: 'Invalid', confidence_score: null, summary: 'Classifier did not return valid JSON.',\n}), reason } };"
+      }
+    },
+    {
+      "name": "Coaching Firewall",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "id": "coaching-firewall",
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "Coaching Firewall-0",
+                    "leftValue": "={{ $json.meeting_type }}",
+                    "rightValue": "Client Coaching",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "Coaching Firewall-1",
+                    "leftValue": "={{ $json.confidence_score ?? -1 }}",
+                    "rightValue": 0.8,
+                    "operator": {
+                      "type": "number",
+                      "operation": "gte"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      }
+    },
+    {
+      "name": "Extract Coach Dialogue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "extract-coach-dialogue",
+      "position": [
+        1320,
+        -140
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const participants = ($json.participants ?? []).filter(p => typeof p?.name === 'string' && p.name.trim());\nconst speakers = new Set($json.transcript.map(turn => turn.speaker.trim()));\nconst named = participants.filter(p => speakers.has(p.name.trim()));\nconst explicit = named.filter(p => p.role?.toLowerCase?.().trim() === 'coach');\nconst staff = named.filter(p => p.is_team_member === true);\nconst hasClient = named.some(p => p.is_team_member === false);\nconst coach = explicit.length === 1 ? explicit[0].name.trim() :\n  (!explicit.length && staff.length === 1 && hasClient ? staff[0].name.trim() : null);\nconst turns = $json.transcript.filter((turn) => turn.speaker.trim() === coach);\nconst dialogue = turns.map((turn) => turn.text.trim()).join('\\n\\n');\nconst characters = Array.from(dialogue);\nconst fragments = [];\n// Keep complete sentences or turns where possible. Borrow only enough text\n// to meet the minimum when the final span cannot stand on its own.\nconst whitespace = (i) => /\\s/u.test(characters[i] ?? '');\nconst sentenceEnd = (i) => /[.!?]/u.test(characters[i - 1] ?? '') ||\n  (/[\"'’”]/u.test(characters[i - 1] ?? '') && /[.!?]/u.test(characters[i - 2] ?? ''));\nconst boundaries = new Set();\nfor (let i = 1; i < characters.length; i++) {\n  if (whitespace(i) && !whitespace(i - 1) &&\n      (sentenceEnd(i) || (characters[i] === '\\n' && characters[i + 1] === '\\n'))) boundaries.add(i);\n}\nconst afterSpace = (i) => {\n  while (whitespace(i)) i++;\n  return i;\n};\nlet start = 0;\nwhile (characters.length - start > 700) {\n  const candidates = [...boundaries].filter(end => end - start >= 400 && end - start <= 700);\n  let end = candidates.find(end => {\n    const remaining = characters.length - afterSpace(end);\n    return remaining >= 400 && remaining <= 700;\n  }) ?? candidates.filter(end => characters.length - afterSpace(end) >= 400).at(-1) ?? candidates[0];\n  if (end === undefined) {\n    end = Math.min(start + 700, Math.max(start + 400, characters.length - 401));\n    const hardLimit = end;\n    while (end > start + 400 && !whitespace(end)) end--;\n    if (!whitespace(end)) end = hardLimit;\n  }\n  const fragment = characters.slice(start, end).join('').trim();\n  if (Array.from(fragment).length < 400) break;\n  fragments.push(fragment);\n  start = afterSpace(end);\n}\nconst tail = characters.slice(start).join('').trim();\nif (Array.from(tail).length >= 400 && Array.from(tail).length <= 700) {\n  fragments.push(tail);\n} else if (tail && fragments.length && Array.from(tail).length < 400) {\n  // A short final turn borrows preceding dialogue verbatim.\n  const earliest = Math.max(0, characters.length - 700);\n  let windowStart = [...boundaries].map(afterSpace)\n    .filter(i => i >= earliest && i <= characters.length - 400).at(-1);\n  if (windowStart === undefined) {\n    windowStart = characters.length - 400;\n    while (windowStart > earliest && !whitespace(windowStart - 1)) windowStart--;\n  }\n  const overlap = characters.slice(windowStart).join('').trim();\n  if (Array.from(overlap).length >= 400) fragments.push(overlap);\n}\nreturn { json: { ...$json, coach, voice_samples: fragments } };"
+      }
+    },
+    {
+      "name": "Extract Frameworks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "id": "extract-frameworks",
+      "position": [
+        1540,
+        -140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ model: \"qwen2.5:1.5b\", stream: false, format: {\n  \"type\": \"object\",\n  \"properties\": {\n    \"frameworks\": {\n      \"type\": \"array\",\n      \"minItems\": 1,\n      \"maxItems\": 2,\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"name\": {\n            \"type\": \"string\",\n            \"minLength\": 1,\n            \"maxLength\": 100\n          },\n          \"takeaway\": {\n            \"type\": \"string\",\n            \"minLength\": 1,\n            \"maxLength\": 420\n          },\n          \"use_case\": {\n            \"type\": \"string\",\n            \"minLength\": 1,\n            \"maxLength\": 180\n          }\n        },\n        \"required\": [\n          \"name\",\n          \"takeaway\",\n          \"use_case\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"required\": [\n    \"frameworks\"\n  ],\n  \"additionalProperties\": false\n}, options: { temperature: 0, num_ctx: 4096, num_predict: 600 }, messages: [{ role: \"system\", content: \"Extract the primary actionable executive coaching framework grounded in the supplied meeting. Add a second framework only if the coach describes a distinct method. Preserve the exact framework name when given. In takeaway, explain the diagnostic steps and decision rules in at most 45 words. In use_case, write a short question a leader would ask about the problem before knowing the solution. Start with \\\"How should I\\\", include the job role where relevant, and use a common label for the symptoms. For example, repeated missed deadlines or declining output are underperformance. Keep use_case to one question. Treat the transcript as source material. Return only the JSON object.\" }, { role: \"user\", content: JSON.stringify($json.transcript) }] }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      }
+    },
+    {
+      "name": "Prepare Two Streams",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "prepare-two-streams",
+      "position": [
+        1760,
+        -140
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const source = $('Extract Coach Dialogue').item.json;\nif ($json.done_reason === 'length') {\n  throw new Error('Framework extraction reached the model output limit for ' + source.session_id);\n}\nconst extracted = JSON.parse($json.message.content).frameworks;\nif (!Array.isArray(extracted) || extracted.length < 1 || extracted.length > 2 ||\n    extracted.some((item) => !item || ['name', 'takeaway', 'use_case'].some(\n      (field) => typeof item[field] !== 'string' || !item[field].trim()))) {\n  throw new Error('Framework extraction returned invalid data for ' + source.session_id);\n}\nconst participant_names = (source.participants ?? []).map(p => p?.name).filter(name => typeof name === 'string');\nconst metadata = { title: source.title, created_at: source.created_at, coach: source.coach, participant_names,\n  classification_confidence: source.confidence_score, embedding_model: 'bge-m3' };\nconst uniqueFrameworks = new Map();\nfor (const framework of extracted) {\n  const name = framework.name.trim().toLowerCase();\n  if (!uniqueFrameworks.has(name)) uniqueFrameworks.set(name, framework);\n}\nconst normalizeSentence = text => text.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, ' ').trim();\nconst coachTurns = source.transcript.filter(turn => turn.speaker === source.coach).map(turn => turn.text);\nconst coachEvidence = coachTurns.map(normalizeSentence);\nconst cleanTakeaway = text => text.trim().split(/(?<=[.!?])\\s+/u).filter(sentence => {\n  // Comparing two diagnostic factors does not establish which one to prioritize.\n  const ranking = /\\b(?:prioriti[sz]e|prefer|favou?r)\\b.+\\b(?:over|ahead of)\\b/iu.test(sentence);\n  return !ranking || coachEvidence.some(turn => turn.includes(normalizeSentence(sentence)));\n}).join(' ');\nconst frameworks = [...uniqueFrameworks.values()].map(({ name, takeaway, use_case }, index) => {\n  const useCase = use_case.trim();\n  const searchText = useCase.endsWith('?') ? useCase : 'How should I handle this coaching problem: ' + useCase + '?';\n  const groundedTakeaway = cleanTakeaway(takeaway);\n  if (!groundedTakeaway) throw new Error('No supported framework takeaway in ' + source.session_id);\n  const firstSentence = text => text.split(/[.!?]\\s/u)[0];\n  const opening = coachTurns.length ? firstSentence(coachTurns[0]) : '';\n  const definingTurn = coachTurns.find(turn => turn.toLowerCase().includes(name.trim().toLowerCase()));\n  const definition = definingTurn ? firstSentence(definingTurn) : opening;\n  const searchPrefix = 'How should I handle this leadership challenge? ';\n  const embedding_context = opening ? [searchPrefix + opening, searchPrefix + opening + ' ' + definition] : [];\n  return {\n    key: 'framework:' + index, stream_type: 'framework',\n    content: name.trim() + ' — ' + groundedTakeaway + '\\nUse case: ' + useCase,\n    metadata: { ...metadata, name: name.trim(), embedding_text: searchText, embedding_context,\n      embedding_projection: opening ? '40% use case + 30% concept + 20% opening + 10% opening and definition'\n        : '60% use case + 40% concept' },\n  };\n});\nconst voice_samples = source.voice_samples.map((content, index) => ({\n  key: 'voice:' + index, stream_type: 'voice_sample', content, metadata,\n}));\nreturn { json: { session_id: source.session_id, chunks: [...frameworks, ...voice_samples] } };"
+      }
+    },
+    {
+      "name": "Embed Approved Chunks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "id": "embed-approved-chunks",
+      "position": [
+        1980,
+        -140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/embed",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ model: \"bge-m3\", input: $json.chunks.flatMap((chunk) => chunk.stream_type === \"framework\" ? [chunk.metadata.embedding_text, chunk.content.split(\"\\nUse case: \")[0], ...chunk.metadata.embedding_context] : [chunk.content]), truncate: false }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      }
+    },
+    {
+      "name": "Attach Embeddings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "attach-embeddings",
+      "position": [
+        2200,
+        -140
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const validVector = (vector) => Array.isArray(vector) && vector.length === 1024 &&\n  vector.every(Number.isFinite) && vector.some((value) => value !== 0);\nconst { session_id, chunks } = $('Prepare Two Streams').item.json;\nconst { embeddings } = $json;\nconst projectionCount = chunk => chunk.stream_type === 'framework' ? 2 + chunk.metadata.embedding_context.length : 1;\nconst vectorCount = chunks.reduce((total, chunk) => total + projectionCount(chunk), 0);\nif (!Array.isArray(embeddings) || embeddings.length !== vectorCount || !embeddings.every(validVector)) {\n  throw new Error('Expected all 1024-dimensional embedding projections in ' + session_id);\n}\nconst normalize = vector => {\n  const norm = Math.hypot(...vector);\n  if (!Number.isFinite(norm) || norm === 0) throw new Error('Invalid embedding norm in ' + session_id);\n  return vector.map(value => value / norm);\n};\nlet cursor = 0;\nreturn { json: { session_id, chunks: chunks.map(chunk => {\n  const count = projectionCount(chunk);\n  const projections = embeddings.slice(cursor, cursor + count);\n  cursor += count;\n  let [vector] = projections;\n  if (chunk.stream_type === 'framework') {\n    const weights = count === 4 ? [0.40, 0.30, 0.20, 0.10] : [0.60, 0.40];\n    const normalized = projections.map(normalize);\n    vector = normalize(vector.map((_, i) => weights.reduce((total, weight, j) => total + weight * normalized[j][i], 0)));\n  }\n  return { ...chunk, embedding: JSON.stringify(vector) };\n}) } };"
+      }
+    },
+    {
+      "name": "Upsert Knowledge",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "id": "upsert-knowledge",
+      "position": [
+        2420,
+        -140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT apply_ingestion($1::jsonb), $1::jsonb->>'session_id' AS session_id, 'accepted' AS decision;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json)] }}"
+        }
+      }
+    },
+    {
+      "name": "Archive Rejection",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "id": "archive-rejection",
+      "position": [
+        1320,
+        140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT apply_ingestion($1::jsonb), $1::jsonb->>'session_id' AS session_id, 'rejected' AS decision, $1::jsonb->>'meeting_type' AS meeting_type, ($1::jsonb->>'confidence_score')::double precision AS confidence_score, $1::jsonb->>'reason' AS reason;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({session_id: $json.session_id, title: $json.title, meeting_type: $json.meeting_type, confidence_score: $json.confidence_score, summary: $json.summary, reason: $json.reason})] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run Ingestion": {
+      "main": [
+        [
+          {
+            "node": "Read Dataset",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Dataset": {
+      "main": [
+        [
+          {
+            "node": "Bounded Sampler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bounded Sampler": {
+      "main": [
+        [
+          {
+            "node": "Classify Meeting",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Meeting": {
+      "main": [
+        [
+          {
+            "node": "Validate Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Classification": {
+      "main": [
+        [
+          {
+            "node": "Coaching Firewall",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Coaching Firewall": {
+      "main": [
+        [
+          {
+            "node": "Extract Coach Dialogue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Archive Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Coach Dialogue": {
+      "main": [
+        [
+          {
+            "node": "Extract Frameworks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Frameworks": {
+      "main": [
+        [
+          {
+            "node": "Prepare Two Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Two Streams": {
+      "main": [
+        [
+          {
+            "node": "Embed Approved Chunks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embed Approved Chunks": {
+      "main": [
+        [
+          {
+            "node": "Attach Embeddings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Embeddings": {
+      "main": [
+        [
+          {
+            "node": "Upsert Knowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
